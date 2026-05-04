@@ -58,12 +58,14 @@ class Executor:
                 else:
                     task_step.status = "done"
                     task.progress = max(task.progress, int(index / total * 100))
+                    task_service.save_checkpoint(task, plan_step.step_id)
                     await task_service.log(task, f"完成：{plan_step.name}")
                 await task_service.persist_and_publish(task)
                 await asyncio.sleep(0.25)
             task.status = "completed"
             task.current_step = "任务完成"
             task.progress = 100
+            task_service.save_checkpoint(task, "task_completed")
             await task_service.persist_and_publish(task)
         except Exception as exc:
             task.status = "failed"
@@ -73,6 +75,7 @@ class Executor:
 
     async def _apply_result(self, task: TaskState, step: SkillPlanStep, result: ToolResult) -> None:
         if result.artifact:
+            result.artifact.source_step_id = step.step_id
             await task_service.add_artifact(task, result.artifact)
             task.context.setdefault("artifact_urls", []).append(result.artifact.url)
         if result.url and result.url not in task.context.setdefault("artifact_urls", []):

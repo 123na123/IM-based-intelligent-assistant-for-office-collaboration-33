@@ -4,8 +4,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 
-TaskStatus = Literal["created", "running", "completed", "failed"]
+TaskStatus = Literal["created", "running", "completed", "failed", "waiting_for_user"]
 StepStatus = Literal["pending", "running", "done", "failed"]
+TriggerSource = Literal["web", "im", "followup"]
 
 
 class Artifact(BaseModel):
@@ -16,6 +17,11 @@ class Artifact(BaseModel):
     preview: str = ""
     content: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    version: int = 1
+    parent_artifact_id: str | None = None
+    source_task_id: str | None = None
+    source_step_id: str | None = None
+    editable_state: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskStep(BaseModel):
@@ -45,6 +51,10 @@ class TaskState(BaseModel):
     title: str
     command: str
     chat_id: str | None = None
+    workspace_id: str | None = None
+    parent_task_id: str | None = None
+    trigger_source: TriggerSource = "web"
+    latest_checkpoint_id: str | None = None
     status: TaskStatus = "created"
     progress: int = 0
     current_step: str = ""
@@ -71,3 +81,50 @@ class CreateDemoTaskResponse(BaseModel):
 
 class FollowupCommandRequest(BaseModel):
     command: str
+
+
+class ConversationSession(BaseModel):
+    session_id: str
+    chat_id: str
+    workspace_id: str | None = None
+    active_task_id: str | None = None
+    status: str = "active"
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class WorkspaceState(BaseModel):
+    workspace_id: str
+    chat_id: str | None = None
+    title: str
+    active_task_id: str | None = None
+    task_ids: list[str] = Field(default_factory=list)
+    artifact_ids: list[str] = Field(default_factory=list)
+    current_doc_artifact_id: str | None = None
+    current_slide_artifact_id: str | None = None
+    current_whiteboard_artifact_id: str | None = None
+    memory: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class TaskCheckpoint(BaseModel):
+    checkpoint_id: str
+    task_id: str
+    step_id: str | None = None
+    snapshot_json: dict[str, Any]
+    created_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class ArtifactVersion(BaseModel):
+    version_id: str
+    artifact_id: str
+    task_id: str
+    workspace_id: str | None = None
+    artifact_type: str
+    title: str
+    content: str | dict[str, Any]
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    version: int
+    parent_version_id: str | None = None
+    created_at: datetime = Field(default_factory=datetime.utcnow)

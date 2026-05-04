@@ -17,6 +17,11 @@ export interface Artifact {
   preview: string;
   content?: string;
   metadata?: Record<string, unknown>;
+  version: number;
+  parent_artifact_id?: string | null;
+  source_task_id?: string | null;
+  source_step_id?: string | null;
+  editable_state?: Record<string, unknown>;
 }
 
 export interface AgentLog {
@@ -28,6 +33,11 @@ export interface TaskState {
   task_id: string;
   title: string;
   command: string;
+  chat_id?: string | null;
+  workspace_id?: string | null;
+  parent_task_id?: string | null;
+  trigger_source?: string;
+  latest_checkpoint_id?: string | null;
   status: string;
   progress: number;
   current_step: string;
@@ -40,25 +50,45 @@ export interface TaskState {
   updated_at?: string;
 }
 
+export interface ArtifactVersion {
+  version_id: string;
+  artifact_id: string;
+  task_id: string;
+  workspace_id?: string | null;
+  artifact_type: string;
+  title: string;
+  content: string | Record<string, unknown>;
+  metadata: Record<string, unknown>;
+  version: number;
+  parent_version_id?: string | null;
+  created_at?: string;
+}
+
 export async function createDemoTask(command: string): Promise<{ task_id: string; status: string }> {
   const res = await fetch("/api/tasks/demo", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command, use_mock_messages: true })
   });
-  if (!res.ok) throw new Error("创建任务失败");
+  if (!res.ok) throw new Error("Failed to create task");
   return res.json();
 }
 
 export async function listTasks(): Promise<TaskState[]> {
   const res = await fetch("/api/tasks");
-  if (!res.ok) throw new Error("读取任务列表失败");
+  if (!res.ok) throw new Error("Failed to load tasks");
   return res.json();
 }
 
 export async function getTask(taskId: string): Promise<TaskState> {
   const res = await fetch(`/api/tasks/${taskId}`);
-  if (!res.ok) throw new Error("读取任务失败");
+  if (!res.ok) throw new Error("Failed to load task");
+  return res.json();
+}
+
+export async function listArtifactVersions(taskId: string, artifactType: string): Promise<ArtifactVersion[]> {
+  const res = await fetch(`/api/tasks/${taskId}/versions/${artifactType}`);
+  if (!res.ok) throw new Error("Failed to load artifact versions");
   return res.json();
 }
 
@@ -68,6 +98,6 @@ export async function sendFollowup(taskId: string, command: string): Promise<Tas
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ command })
   });
-  if (!res.ok) throw new Error("发送修改指令失败");
+  if (!res.ok) throw new Error("Failed to send follow-up command");
   return res.json();
 }

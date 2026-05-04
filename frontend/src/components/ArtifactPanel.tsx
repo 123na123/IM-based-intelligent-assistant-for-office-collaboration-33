@@ -12,9 +12,16 @@ export default function ArtifactPanel({ artifacts }: { artifacts: Artifact[] }) 
       <div className="panelTitle"><h2>成果面板</h2><span>{artifacts.length}</span></div>
       <div className="artifactLinks">
         {artifacts.map((artifact) => (
-          <a key={artifact.artifact_id} href={artifact.url} target="_blank" rel="noreferrer">
-            {artifact.title}
-          </a>
+          <div className="artifactLink" key={artifact.artifact_id}>
+            <a href={artifact.url} target="_blank" rel="noreferrer">
+              {artifact.title} <small>v{artifact.version}</small>
+            </a>
+            {artifact.source_task_id && (
+              <a className="historyLink" href={`/api/tasks/${artifact.source_task_id}/versions/${artifact.artifact_type}`} target="_blank" rel="noreferrer">
+                history
+              </a>
+            )}
+          </div>
         ))}
         {artifacts.length === 0 && <p className="empty">文档、PPT 和讲稿会出现在这里。</p>}
       </div>

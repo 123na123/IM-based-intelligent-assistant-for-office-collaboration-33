@@ -1,7 +1,15 @@
-from fastapi import APIRouter, HTTPException
+import asyncio
+
+from fastapi import APIRouter, HTTPException, Query
 
 from app.agent.orchestrator import orchestrator
-from app.models.schemas import CreateDemoTaskRequest, CreateDemoTaskResponse, FollowupCommandRequest, TaskState
+from app.models.schemas import (
+    ArtifactVersion,
+    CreateDemoTaskRequest,
+    CreateDemoTaskResponse,
+    FollowupCommandRequest,
+    TaskState,
+)
 from app.services.task_service import task_service
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
@@ -18,6 +26,30 @@ async def get_tasks() -> list[TaskState]:
     return task_service.list()
 
 
+@router.get("/by-chat/{chat_id}", response_model=TaskState)
+async def get_task_by_chat(chat_id: str) -> TaskState:
+    task = task_service.get_active_task_by_chat(chat_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="active task not found")
+    return task
+
+
+@router.get("/active", response_model=TaskState)
+async def get_active_task(chat_id: str = Query(...)) -> TaskState:
+    task = task_service.get_active_task_by_chat(chat_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="active task not found")
+    return task
+
+
+@router.get("/active-waiting", response_model=TaskState)
+async def get_active_waiting_task(chat_id: str = Query(...)) -> TaskState:
+    task = task_service.get_active_task_by_chat(chat_id)
+    if not task or task.status != "waiting_for_user":
+        raise HTTPException(status_code=404, detail="waiting task not found")
+    return task
+
+
 @router.get("/{task_id}", response_model=TaskState)
 async def get_task(task_id: str) -> TaskState:
     task = task_service.get(task_id)
@@ -26,9 +58,25 @@ async def get_task(task_id: str) -> TaskState:
     return task
 
 
+@router.get("/{task_id}/versions/{artifact_type}", response_model=list[ArtifactVersion])
+async def get_artifact_versions(task_id: str, artifact_type: str) -> list[ArtifactVersion]:
+    if not task_service.get(task_id):
+        raise HTTPException(status_code=404, detail="task not found")
+    return task_service.list_artifact_versions(task_id, artifact_type)
+
+
 @router.post("/{task_id}/command", response_model=TaskState)
 async def followup(task_id: str, payload: FollowupCommandRequest) -> TaskState:
-    task = await orchestrator.handle_followup_command(task_id, payload.command)
+    task = task_service.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="task not found")
+    asyncio.create_task(orchestrator.handle_followup_command(task_id, payload.command))
+    return task
+
+
+@router.post("/{task_id}/resume", response_model=TaskState)
+async def resume(task_id: str, payload: FollowupCommandRequest | None = None) -> TaskState:
+    task = await orchestrator.resume_task(task_id, payload.command if payload else "")
     if not task:
         raise HTTPException(status_code=404, detail="task not found")
     return task

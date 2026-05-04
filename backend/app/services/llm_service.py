@@ -277,6 +277,8 @@ class LLMService:
         return self.mock.generate_speaker_notes(slides)
 
     async def modify_doc(self, doc: str, instruction: str) -> str:
+        source = self._clip_for_revision(doc)
+        doc = source
         try:
             text = await self._chat_text(
                 "你是文档编辑助手。请根据用户指令修改 Markdown 文档，直接输出完整修改后的 Markdown。",
@@ -286,7 +288,14 @@ class LLMService:
                 return text
         except Exception as exc:
             self._fallback(exc)
-        return self.mock.modify_doc(doc, instruction)
+        return self.mock.modify_doc(source, instruction)
+
+    def _clip_for_revision(self, doc: str, limit: int = 16000) -> str:
+        if len(doc) <= limit:
+            return doc
+        head = doc[: int(limit * 0.7)]
+        tail = doc[-int(limit * 0.3) :]
+        return f"{head}\n\n<!-- Content clipped for fast revision; middle omitted. -->\n\n{tail}"
 
     async def modify_slides(self, slides: dict[str, Any], instruction: str) -> dict[str, Any]:
         try:

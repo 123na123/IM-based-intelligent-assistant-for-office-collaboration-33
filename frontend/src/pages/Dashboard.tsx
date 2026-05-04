@@ -3,6 +3,7 @@ import CommandBox from "../components/CommandBox";
 import TaskTimeline from "../components/TaskTimeline";
 import AgentLogPanel from "../components/AgentLogPanel";
 import ArtifactPanel from "../components/ArtifactPanel";
+import WorkspacePanel from "../components/WorkspacePanel";
 
 interface Props {
   task: TaskState | null;
@@ -23,6 +24,7 @@ export default function Dashboard(props: Props) {
             <p>Agent 主驾驶办公闭环 Demo</p>
           </div>
         </div>
+        <WorkspacePanel task={props.task} />
         <CommandBox {...props} />
       </aside>
       <section className="centerPane">

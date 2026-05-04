@@ -33,6 +33,7 @@ class LarkIMTool:
         return [{"sender": "lark", "text": result.get("stdout", "")}]
 
     def send_text(self, chat_id: str | None, text: str) -> dict:
+        text = " ".join(str(text).splitlines())
         if not self.settings.lark_cli_enabled or not chat_id:
             return {"ok": True, "mock": True, "text": text}
         result = self.cli.run(["im", "+messages-send", "--as", "bot", "--chat-id", chat_id, "--text", text])

@@ -11,6 +11,7 @@ import httpx
 
 
 BACKEND_URL = os.getenv("AGENTPILOT_BACKEND_URL", "http://localhost:8000/api/tasks/demo")
+BACKEND_BASE_URL = BACKEND_URL.split("/api/tasks", 1)[0]
 POST_TIMEOUT_SECONDS = float(os.getenv("AGENTPILOT_POST_TIMEOUT_SECONDS", "240"))
 CREATE_ALL_MESSAGES = os.getenv("AGENTPILOT_CREATE_ALL_MESSAGES", "").lower() in {"1", "true", "yes", "on"}
 RECENT_BY_CHAT: dict[str, deque[dict]] = defaultdict(lambda: deque(maxlen=20))
@@ -59,6 +60,74 @@ def should_create_task(text: str) -> bool:
     if CREATE_ALL_MESSAGES:
         return True
     return any(word in text for word in TRIGGER_WORDS) or bool(TRIGGER_PATTERN.search(text))
+
+
+def is_followup_text(text: str) -> bool:
+    lowered = text.lower()
+    keywords = (
+        "进度",
+        "怎么样",
+        "改",
+        "修改",
+        "正式",
+        "润色",
+        "ppt",
+        "slide",
+        "补一页",
+        "发到群",
+        "发送",
+        "deliver",
+        "补充",
+        "继续",
+    )
+    return any(keyword in lowered for keyword in keywords)
+
+
+def is_followup_text(text: str) -> bool:
+    lowered = text.lower()
+    keywords = (
+        "\u8fdb\u5ea6",
+        "\u600e\u4e48\u6837",
+        "\u6539",
+        "\u4fee\u6539",
+        "\u6b63\u5f0f",
+        "\u6da6\u8272",
+        "ppt",
+        "slide",
+        "\u5e7b\u706f\u7247",
+        "\u8865\u4e00\u9875",
+        "\u53d1\u5230\u7fa4",
+        "\u53d1\u7fa4",
+        "\u53d1\u9001",
+        "deliver",
+        "\u8865\u5145",
+        "\u7ee7\u7eed",
+    )
+    return any(keyword in lowered for keyword in keywords)
+
+
+def get_active_task(chat_id: str) -> dict | None:
+    try:
+        response = httpx.get(f"{BACKEND_BASE_URL}/api/tasks/active", params={"chat_id": chat_id}, timeout=8)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPError as exc:
+        print(f"active task lookup failed: {exc}", file=sys.stderr)
+        return None
+
+
+def get_waiting_task(chat_id: str) -> dict | None:
+    try:
+        response = httpx.get(f"{BACKEND_BASE_URL}/api/tasks/active-waiting", params={"chat_id": chat_id}, timeout=8)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPError as exc:
+        print(f"waiting task lookup failed: {exc}", file=sys.stderr)
+        return None
 
 
 def resolve_lark_cli() -> str | None:
@@ -129,6 +198,36 @@ def main() -> None:
                     }
                 )
                 print(f"received IM event: chat_id={chat_id} text={text}", flush=True)
+                waiting_task = get_waiting_task(chat_id) if chat_id else None
+                active_task = get_active_task(chat_id) if chat_id and not waiting_task else None
+                if waiting_task:
+                    print(f"resuming waiting task: {waiting_task.get('task_id')}", flush=True)
+                    try:
+                        response = httpx.post(
+                            f"{BACKEND_BASE_URL}/api/tasks/{waiting_task['task_id']}/resume",
+                            json={"command": text},
+                            timeout=POST_TIMEOUT_SECONDS,
+                        )
+                        response.raise_for_status()
+                        data = response.json()
+                        print(f"resumed waiting task: {data.get('task_id')} status={data.get('status')}", flush=True)
+                    except httpx.HTTPError as exc:
+                        print(f"resume failed: {exc}", file=sys.stderr)
+                    continue
+                if active_task and is_followup_text(text):
+                    print(f"following up existing task: {active_task.get('task_id')}", flush=True)
+                    try:
+                        response = httpx.post(
+                            f"{BACKEND_BASE_URL}/api/tasks/{active_task['task_id']}/command",
+                            json={"command": text},
+                            timeout=POST_TIMEOUT_SECONDS,
+                        )
+                        response.raise_for_status()
+                        data = response.json()
+                        print(f"followed up existing task: {data.get('task_id')} status={data.get('status')}", flush=True)
+                    except httpx.HTTPError as exc:
+                        print(f"follow-up failed: {exc}", file=sys.stderr)
+                    continue
                 if not should_create_task(text):
                     print("cached message only; no task trigger matched", flush=True)
                     continue
@@ -143,7 +242,7 @@ def main() -> None:
                     response = httpx.post(BACKEND_URL, json=payload, timeout=POST_TIMEOUT_SECONDS)
                     response.raise_for_status()
                     data = response.json()
-                    print(f"created task: {data.get('task_id')} status={data.get('status')}", flush=True)
+                    print(f"created new task: {data.get('task_id')} status={data.get('status')}", flush=True)
                 except httpx.TimeoutException as exc:
                     print(
                         f"backend post timed out after {POST_TIMEOUT_SECONDS}s: {exc}. "
