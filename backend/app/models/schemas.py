@@ -30,6 +30,8 @@ class TaskStep(BaseModel):
     tool: str
     status: StepStatus = "pending"
     detail: str = ""
+    scene_id: str | None = None
+    scene_name: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -44,6 +46,8 @@ class TaskPlan(BaseModel):
     need_clarification: bool = False
     clarification_question: str = ""
     steps: list[TaskStep]
+    scenes: list[str] = Field(default_factory=list)
+    plan_mode: Literal["template", "scene_runtime", "fallback"] = "template"
 
 
 class TaskState(BaseModel):

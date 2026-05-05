@@ -240,11 +240,17 @@ class Orchestrator:
                 step_id=step.step_id,
                 name=step.name,
                 tool=step.tool,
+                scene_id=step.scene_id,
+                scene_name=step.scene_name,
                 metadata={
                     "skill_name": step.skill_name,
                     "args": step.args,
                     "expected_output": step.expected_output,
                     "requires_confirmation": step.requires_confirmation,
+                    "scene_id": step.scene_id,
+                    "scene_name": step.scene_name,
+                    "plan_mode": plan.plan_mode,
+                    **step.metadata,
                 },
             )
             for step in plan.steps

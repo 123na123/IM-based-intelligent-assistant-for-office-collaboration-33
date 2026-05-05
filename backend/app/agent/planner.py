@@ -2,6 +2,7 @@ from typing import Any
 
 from app.agent.action_parser import AgentJSONParseError, parse_agent_plan
 from app.agent.prompt_assembler import build_planner_prompt
+from app.agent.scenes import SceneRegistry, SceneSpec
 from app.config import get_settings
 from app.models.schemas import TaskPlan, TaskStep
 from app.services.llm_service import LLMService
@@ -111,6 +112,7 @@ class Planner:
         self.llm = llm_service or LLMService()
         self.registry = registry or SkillRegistry()
         self.fallback = TemplatePlanner()
+        self.scene_planner = SceneRuntimePlanner()
         self.last_fallback_reason: str | None = None
         self.last_source = "template"
 
@@ -123,9 +125,16 @@ class Planner:
         task_context: dict[str, Any] | None = None,
     ) -> AgentPlan:
         self.last_fallback_reason = None
+        try:
+            self.last_source = "scene_runtime"
+            return self.scene_planner.plan(command, intent_result)
+        except Exception as exc:
+            self.last_fallback_reason = f"scene planner failed: {exc}"
+            self.last_source = "fallback"
+
         self.last_source = "llm"
         if not self.settings.agent_use_llm_planner:
-            self.last_fallback_reason = "AGENT_USE_LLM_PLANNER=false"
+            self.last_fallback_reason = self.last_fallback_reason or "AGENT_USE_LLM_PLANNER=false"
             self.last_source = "template"
             return self.fallback.to_agent_plan(intent_result, command, retrieved_skills)
         prompt = build_planner_prompt(
@@ -252,3 +261,87 @@ class Planner:
                 str(step.args.get("instruction") or ""),
             ]
         ).lower()
+
+
+class SceneRuntimePlanner:
+    """Compose explainable A-F scenes and expose them as executable AgentPlan steps."""
+
+    def __init__(self, scene_registry: SceneRegistry | None = None) -> None:
+        self.scenes = scene_registry or SceneRegistry()
+
+    def plan(self, command: str, intent_result: IntentResult) -> AgentPlan:
+        scene_ids = self._compose_scene_ids(intent_result)
+        steps = [
+            self._scene_to_step(index, self.scenes.require(scene_id), command, intent_result)
+            for index, scene_id in enumerate(scene_ids, start=1)
+        ]
+        return AgentPlan(
+            goal=intent_result.primary_goal or intent_result.goal or command,
+            intent=intent_result.intent,
+            summary="Scene runtime plan: " + " -> ".join(scene_ids),
+            steps=steps,
+            scenes=scene_ids,
+            plan_mode="scene_runtime",
+            final_response_hint="Execute the composed scenes and report artifact links.",
+        )
+
+    def _compose_scene_ids(self, intent_result: IntentResult) -> list[str]:
+        if intent_result.needs_clarification or intent_result.need_clarification:
+            return ["clarify_requirement"]
+        requested = set(intent_result.requested_outputs or [])
+        scene_ids = list(intent_result.candidate_scenes or [])
+        if "understand_and_plan" not in scene_ids:
+            scene_ids.insert(0, "understand_and_plan")
+        if "intent_entry" not in scene_ids:
+            scene_ids.insert(0, "intent_entry")
+        if "doc" in requested and "generate_doc" not in scene_ids and "edit_doc" not in scene_ids:
+            scene_ids.append("generate_doc")
+        if "slides" in requested:
+            if "generate_slides" not in scene_ids:
+                scene_ids.append("generate_slides")
+            if "rehearse_slides" not in scene_ids:
+                scene_ids.append("rehearse_slides")
+        if "whiteboard" in requested and "generate_whiteboard" not in scene_ids:
+            scene_ids.append("generate_whiteboard")
+        if requested.intersection({"doc", "slides", "whiteboard", "summary"}) and "deliver_summary" not in scene_ids:
+            scene_ids.append("deliver_summary")
+        return self._order_with_dependencies(list(dict.fromkeys(scene_ids)))
+
+    def _order_with_dependencies(self, scene_ids: list[str]) -> list[str]:
+        ordered: list[str] = []
+
+        def visit(scene_id: str) -> None:
+            if scene_id in ordered:
+                return
+            scene = self.scenes.require(scene_id)
+            for dep in scene.dependencies:
+                if dep in scene_ids or not scene.optional:
+                    visit(dep)
+            ordered.append(scene_id)
+
+        for scene_id in scene_ids:
+            visit(scene_id)
+        return ordered
+
+    def _scene_to_step(self, index: int, scene: SceneSpec, command: str, intent_result: IntentResult) -> SkillPlanStep:
+        return SkillPlanStep(
+            step_id=f"s{index}",
+            name=scene.name,
+            skill_name="scene.runtime",
+            tool="scene",
+            args={"scene_id": scene.scene_id, "command": command, "requested_outputs": intent_result.requested_outputs},
+            expected_output=", ".join(scene.output_keys),
+            requires_confirmation=scene.needs_confirmation,
+            scene_id=scene.scene_id,
+            scene_name=scene.name,
+            metadata={
+                "scene_id": scene.scene_id,
+                "scene_name": scene.name,
+                "description": scene.description,
+                "dependencies": scene.dependencies,
+                "required_tools": scene.required_tools,
+                "optional": scene.optional,
+                "output_keys": scene.output_keys,
+                "runtime": "scene",
+            },
+        )

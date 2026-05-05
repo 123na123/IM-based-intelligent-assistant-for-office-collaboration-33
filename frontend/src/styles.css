@@ -32,6 +32,11 @@ button:disabled { opacity: .55; cursor: not-allowed; }
 .progress { height: 10px; border-radius: 999px; background: #e7edef; overflow: hidden; margin-bottom: 12px; }
 .progress i { display: block; height: 100%; background: #1e6f5f; transition: width .25s; }
 .steps { display: grid; gap: 10px; }
+.sceneCoverage { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 12px; padding: 8px 10px; border: 1px solid #e1e8e9; border-radius: 8px; background: #f7faf9; color: #5f7077; font-size: 12px; }
+.sceneCoverage b { color: #163b35; font-size: 13px; }
+.sceneGroup { display: grid; gap: 8px; }
+.sceneHeader { display: flex; align-items: center; gap: 8px; color: #50626a; font-size: 12px; }
+.sceneHeader span { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: #dce8e5; color: #1e6f5f; font-weight: 800; }
 .step { display: grid; grid-template-columns: 34px 1fr; gap: 10px; align-items: center; padding: 12px; border: 1px solid #edf1f2; border-radius: 8px; background: #fbfcfc; }
 .stepIcon { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: #e7edef; color: #61727b; }
 .step b { font-size: 15px; }

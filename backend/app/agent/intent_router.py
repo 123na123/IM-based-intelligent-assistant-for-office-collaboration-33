@@ -1,4 +1,3 @@
-import re
 from typing import Any
 
 from app.agent.action_parser import AgentJSONParseError, parse_intent_result
@@ -13,83 +12,128 @@ class RuleBasedIntentRouter:
 
     def route(self, command: str) -> IntentResult:
         intent = self._route_intent(command)
-        capabilities = self._capabilities_for(intent, command)
-        risk = "medium" if "im.send_message" in capabilities else "low"
-        if intent in {"modify_doc", "modify_slides", "send_message"}:
-            risk = "medium"
-        goal = self._goal_for(intent, command)
+        structured = self._structured_fields(command, intent)
+        capabilities = self._capabilities_for(structured["requested_outputs"], structured["candidate_scenes"], intent)
+        risk = "medium" if "im.send_message" in capabilities or structured["followup_mode"] == "followup" else "low"
         return IntentResult(
             intent=intent,
-            confidence=0.62 if intent != "clarify" else 0.35,
-            goal=goal,
+            confidence=0.72 if intent != "clarify" else 0.35,
+            goal=command,
+            primary_goal=command,
+            requested_outputs=structured["requested_outputs"],
+            followup_mode=structured["followup_mode"],
+            needs_clarification=structured["needs_clarification"],
             required_capabilities=capabilities,
             risk_level=risk,
-            need_clarification=intent == "clarify",
-            clarification_question="请说明希望生成文档、PPT、表格、待办，还是查询进度。" if intent == "clarify" else None,
+            need_clarification=structured["needs_clarification"],
+            clarification_question=structured["clarification_question"],
+            candidate_scenes=structured["candidate_scenes"],
             raw_command=command,
         )
 
+    def enrich(self, result: IntentResult, command: str) -> IntentResult:
+        intent = result.intent or self._route_intent(command)
+        structured = self._structured_fields(command, intent)
+        if not result.primary_goal:
+            result.primary_goal = result.goal or command
+        if not result.requested_outputs:
+            result.requested_outputs = structured["requested_outputs"]
+        if not result.candidate_scenes:
+            result.candidate_scenes = structured["candidate_scenes"]
+        if result.needs_clarification or result.need_clarification:
+            result.needs_clarification = True
+            result.need_clarification = True
+        else:
+            result.needs_clarification = structured["needs_clarification"]
+            result.need_clarification = structured["needs_clarification"]
+        if result.followup_mode == "new_task":
+            result.followup_mode = structured["followup_mode"]
+        if not result.clarification_question:
+            result.clarification_question = structured["clarification_question"]
+        if not result.required_capabilities:
+            result.required_capabilities = self._capabilities_for(result.requested_outputs, result.candidate_scenes, intent)
+        return result
+
     def _route_intent(self, command: str) -> str:
-        if any(word in command for word in ["进度", "到哪了", "完成了吗"]):
+        text = command.lower()
+        if self._has_any(text, ["进度", "怎么样", "到哪", "progress"]):
             return "query_progress"
-        if ("第" in command and any(word in command for word in ["页", "PPT", "ppt", "演示稿", "幻灯片"])) or "流程图" in command:
-            return "modify_slides"
-        if any(word in command for word in ["改", "修改", "更"]) and any(word in command for word in ["文档", "文件", "技术方案"]):
-            return "modify_doc"
-
-        wants_send = any(word in command for word in ["发到群", "发给", "通知大家", "发送到群", "群里"])
-        wants_doc = any(word in command for word in ["文档", "文件", "方案", "报告", "纪要", "总结"])
-        wants_slides = bool(re.search(r"ppt|PPT|演示稿|幻灯片|汇报", command))
-        wants_table = any(word in command for word in ["表格", "排期", "清单", "负责人", "截止时间", "状态"])
-        wants_todos = any(word in command for word in ["待办", "任务拆", "任务列表"])
-
-        if wants_table:
-            return "create_task_table"
-        if wants_todos:
-            return "create_todos"
-        if wants_send and not wants_doc and not wants_slides:
+        if self._has_any(text, ["发到群", "发群", "发送", "交付", "deliver", "send"]) and not self._has_any(text, ["生成", "制作", "创建"]):
             return "send_message"
+        if self._has_any(text, ["改", "修改", "润色", "正式", "补充"]) and self._has_any(text, ["ppt", "slide", "幻灯片"]):
+            return "modify_slides"
+        if self._has_any(text, ["改", "修改", "润色", "正式", "补充"]) and self._has_any(text, ["文档", "总结"]):
+            return "modify_doc"
+        wants_doc = self._has_any(text, ["文档", "总结文档", "报告", "介绍", "总结"])
+        wants_slides = self._has_any(text, ["ppt", "slide", "幻灯片", "演示"])
+        wants_whiteboard = self._has_any(text, ["白板", "流程图", "流程", "架构图", "思维导图"])
         if wants_doc and wants_slides:
             return "generate_doc_and_slides"
         if wants_slides:
             return "generate_slides"
+        if wants_whiteboard:
+            return "generate_whiteboard"
         if wants_doc:
-            return "summarize_chat" if any(word in command for word in ["总结", "纪要", "摘要", "刚才讨论"]) else "generate_doc"
-        if wants_send:
-            return "multi_step_office_task"
+            return "summarize_chat" if self._has_any(text, ["群聊", "聊天", "讨论", "会议"]) else "generate_doc"
         return "clarify"
 
-    def _capabilities_for(self, intent: str, command: str) -> list[str]:
+    def _structured_fields(self, command: str, intent: str) -> dict[str, Any]:
+        text = command.lower()
+        outputs: list[str] = []
+        if intent == "query_progress":
+            outputs.append("progress")
+        if intent in {"generate_doc", "summarize_chat", "generate_doc_and_slides", "modify_doc"} or self._has_any(text, ["文档", "总结", "报告"]):
+            outputs.append("doc")
+        if intent in {"generate_slides", "generate_doc_and_slides", "modify_slides"} or self._has_any(text, ["ppt", "slide", "幻灯片"]):
+            outputs.append("slides")
+        if intent == "generate_whiteboard" or self._has_any(text, ["白板", "流程图", "架构图", "思维导图"]):
+            outputs.append("whiteboard")
+        if intent == "send_message" or self._has_any(text, ["发到群", "发送", "交付"]):
+            outputs.append("summary")
+        outputs = list(dict.fromkeys(outputs))
+
+        followup_mode = "progress" if intent == "query_progress" else "new_task"
+        if intent in {"modify_doc", "modify_slides", "send_message"}:
+            followup_mode = "followup"
+        needs_clarification = intent == "clarify" or len(outputs) == 0
+
+        scenes = ["intent_entry", "understand_and_plan"]
+        if "doc" in outputs:
+            scenes.append("edit_doc" if intent == "modify_doc" else "generate_doc")
+        if "whiteboard" in outputs:
+            scenes.append("generate_whiteboard")
+        if "slides" in outputs:
+            scenes.extend(["generate_slides", "rehearse_slides"])
+        if "summary" in outputs or "doc" in outputs or "slides" in outputs or "whiteboard" in outputs:
+            scenes.append("deliver_summary")
+        if needs_clarification:
+            scenes = ["clarify_requirement"]
+
+        return {
+            "requested_outputs": outputs,
+            "followup_mode": followup_mode,
+            "needs_clarification": needs_clarification,
+            "clarification_question": "请补充你希望生成的成果类型，例如文档、PPT、白板流程图或发送摘要。" if needs_clarification else None,
+            "candidate_scenes": list(dict.fromkeys(scenes)),
+        }
+
+    def _capabilities_for(self, outputs: list[str], scenes: list[str], intent: str) -> list[str]:
         caps: list[str] = []
-        if any(word in command for word in ["刚才", "群聊", "讨论", "最近"]):
+        if "intent_entry" in scenes:
             caps.append("im.read_recent_messages")
-        if intent in {"summarize_chat", "generate_doc", "generate_doc_and_slides", "multi_step_office_task"}:
-            caps.extend(["im.read_recent_messages", "docs.create"])
-        if intent in {"generate_slides", "generate_doc_and_slides"}:
-            caps.append("slides.create")
-        if intent == "create_task_table":
-            caps.extend(["im.read_recent_messages", "sheets.create"])
-        if intent == "create_todos":
-            caps.extend(["im.read_recent_messages", "tasks.create"])
-        if "群" in command or "发送" in command or "通知" in command:
+        if "doc" in outputs:
+            caps.extend(["local.create_artifact", "docs.create"])
+        if "slides" in outputs:
+            caps.extend(["local.create_artifact", "slides.create"])
+        if "whiteboard" in outputs:
+            caps.append("local.create_artifact")
+        if "deliver_summary" in scenes or intent == "send_message":
             caps.append("im.send_message")
         caps.append("local.create_artifact")
         return list(dict.fromkeys(caps))
 
-    def _goal_for(self, intent: str, command: str) -> str:
-        if intent == "summarize_chat":
-            return "根据最近讨论生成总结文档"
-        if intent == "generate_doc":
-            return "生成项目文档"
-        if intent == "generate_slides":
-            return "生成汇报 PPT"
-        if intent == "generate_doc_and_slides":
-            return "生成文档和汇报 PPT"
-        if intent == "create_task_table":
-            return "把讨论任务整理成表格"
-        if intent == "create_todos":
-            return "拆解讨论中的待办任务"
-        return command
+    def _has_any(self, text: str, keywords: list[str]) -> bool:
+        return any(keyword.lower() in text for keyword in keywords)
 
 
 class IntentRouter:
@@ -116,7 +160,7 @@ class IntentRouter:
             return self.fallback.route(command)
         prompt = build_intent_prompt(command, recent_messages, task_context)
         text = await self.llm.chat_text(
-            "你是飞书办公 Agent 的意图识别器。只输出 JSON，不要输出 markdown。",
+            "You are an AgentPilot intent router. Return strict JSON only.",
             prompt,
             json_mode=True,
         )
@@ -127,7 +171,7 @@ class IntentRouter:
         try:
             result = parse_intent_result(text, command)
             self.last_source = "llm"
-            return result
+            return self.fallback.enrich(result, command)
         except AgentJSONParseError as exc:
             self.last_fallback_reason = str(exc)
             self.last_source = "rule"

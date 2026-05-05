@@ -6,6 +6,8 @@ export interface TaskStep {
   tool: string;
   status: StepStatus;
   detail?: string;
+  scene_id?: string | null;
+  scene_name?: string | null;
   metadata?: Record<string, unknown>;
 }
 

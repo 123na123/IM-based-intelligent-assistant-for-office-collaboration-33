@@ -38,15 +38,18 @@ class Executor:
                 task.progress = max(task.progress, int((index - 1) / total * 100))
                 await task_service.log(task, f"[executor] running {plan_step.step_id} with skill {plan_step.skill_name}")
                 resolved = self._resolve_args(deepcopy(plan_step.args), task, task.context["observations"])
-                result = await self.tool_executor.execute(
-                    plan_step.skill_name,
-                    plan_step.tool,
-                    resolved,
-                    task.context,
-                    task.command,
-                    task.chat_id,
-                    use_mock_messages,
-                )
+                if plan_step.tool == "scene" or plan_step.metadata.get("runtime") == "scene":
+                    result = await self._execute_scene_step(task, plan_step, resolved, use_mock_messages)
+                else:
+                    result = await self.tool_executor.execute(
+                        plan_step.skill_name,
+                        plan_step.tool,
+                        resolved,
+                        task.context,
+                        task.command,
+                        task.chat_id,
+                        use_mock_messages,
+                    )
                 task.context["observations"][plan_step.step_id] = result.model_dump(mode="json")
                 await self._apply_result(task, plan_step, result)
                 if not result.ok:
@@ -59,6 +62,11 @@ class Executor:
                     task_step.status = "done"
                     task.progress = max(task.progress, int(index / total * 100))
                     task_service.save_checkpoint(task, plan_step.step_id)
+                    if isinstance(result.raw, dict) and result.raw.get("pause"):
+                        task.status = "waiting_for_user"
+                        task.current_step = plan_step.name
+                        await task_service.persist_and_publish(task)
+                        return
                     await task_service.log(task, f"完成：{plan_step.name}")
                 await task_service.persist_and_publish(task)
                 await asyncio.sleep(0.25)
@@ -72,6 +80,119 @@ class Executor:
             task.current_step = "任务失败"
             await task_service.log(task, f"任务失败：{exc}")
             await task_service.persist_and_publish(task)
+
+    async def _execute_scene_step(
+        self,
+        task: TaskState,
+        step: SkillPlanStep,
+        args: dict[str, Any],
+        use_mock_messages: bool,
+    ) -> ToolResult:
+        scene_id = step.scene_id or args.get("scene_id") or step.metadata.get("scene_id")
+        handlers = {
+            "intent_entry": self._scene_intent_entry,
+            "understand_and_plan": self._scene_understand_and_plan,
+            "generate_doc": self._scene_generate_doc,
+            "edit_doc": self._scene_generate_doc,
+            "generate_whiteboard": self._scene_generate_whiteboard,
+            "generate_slides": self._scene_generate_slides,
+            "rehearse_slides": self._scene_rehearse_slides,
+            "sync_multi_device": self._scene_sync_multi_device,
+            "deliver_summary": self._scene_deliver_summary,
+            "clarify_requirement": self._scene_clarify_requirement,
+        }
+        handler = handlers.get(str(scene_id))
+        if not handler:
+            return ToolResult(ok=False, error=f"unsupported scene: {scene_id}")
+        await task_service.log(task, f"[scene] {scene_id}: {step.scene_name or step.name}")
+        return await handler(task, step, args, use_mock_messages)
+
+    async def _scene_intent_entry(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        return await self.tool_executor.execute(
+            "im.read_recent_messages",
+            "im",
+            {"limit": 30},
+            task.context,
+            task.command,
+            task.chat_id,
+            use_mock_messages,
+        )
+
+    async def _scene_understand_and_plan(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        messages = task.context.get("messages", [])
+        summary = await self.tool_executor.llm.summarize_chat(messages if isinstance(messages, list) else [])
+        task.context["summary"] = summary
+        task.context["planning_notes"] = {"requested_outputs": args.get("requested_outputs") or [], "source": "scene_runtime"}
+        return ToolResult(ok=True, output=task.context["planning_notes"], raw=self.tool_executor._llm_raw())
+
+    async def _scene_generate_doc(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        markdown = await self.tool_executor.llm.generate_summary_doc(task.context.get("messages", []), task.command)
+        if not markdown:
+            markdown = await self.tool_executor.llm.generate_doc(str(task.context.get("summary") or task.command))
+        task.context["doc_markdown"] = markdown
+        title = self.tool_executor._title_from_markdown(markdown) or task.title or "AgentPilot Document"
+        artifact = self.tool_executor.docs.create_doc(title, markdown)
+        artifact.source_task_id = task.task_id
+        task.context["current_doc_artifact_id"] = artifact.artifact_id
+        return ToolResult(ok=True, output=markdown, artifact=artifact, url=artifact.url, raw=artifact.metadata)
+
+    async def _scene_generate_whiteboard(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        instruction = "Generate a concise whiteboard or flowchart spec in Mermaid markdown."
+        spec = await self.tool_executor.llm.generate_structured_content(task.command, instruction, task.context)
+        task.context["whiteboard_spec"] = spec
+        artifact = self.tool_executor.local.save_markdown("Whiteboard flow spec", spec, "whiteboard")
+        artifact.source_task_id = task.task_id
+        task.context["current_whiteboard_artifact_id"] = artifact.artifact_id
+        return ToolResult(ok=True, output=spec, artifact=artifact, url=artifact.url, raw={"provider": self.tool_executor.llm.last_provider})
+
+    async def _scene_generate_slides(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        source = str(task.context.get("doc_markdown") or task.context.get("summary") or task.command)
+        slides = await self.tool_executor.llm.generate_slides(source)
+        task.context["slides"] = slides
+        task.context["slide_deck"] = slides
+        title = str(slides.get("title") if isinstance(slides, dict) else "") or f"{task.title} PPT"
+        artifact = self.tool_executor.slides.create_slides(title, slides)
+        artifact.source_task_id = task.task_id
+        artifact.metadata["slides"] = slides
+        task.context["current_slide_artifact_id"] = artifact.artifact_id
+        return ToolResult(ok=True, output=slides, artifact=artifact, url=artifact.url, raw=artifact.metadata)
+
+    async def _scene_rehearse_slides(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        slides = task.context.get("slides") or task.context.get("slide_deck") or {}
+        notes = await self.tool_executor.llm.generate_speaker_notes(slides)
+        task.context["speaker_notes"] = notes
+        artifact = self.tool_executor.local.save_markdown("Speaker notes", notes, "speaker_notes")
+        artifact.source_task_id = task.task_id
+        return ToolResult(ok=True, output=notes, artifact=artifact, url=artifact.url, raw=self.tool_executor._llm_raw())
+
+    async def _scene_sync_multi_device(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        sync_state = {"workspace_id": task.workspace_id, "chat_id": task.chat_id, "artifact_urls": task.context.get("artifact_urls", [])}
+        task.context["sync_state"] = sync_state
+        return ToolResult(ok=True, output=sync_state, raw={"synced": True})
+
+    async def _scene_deliver_summary(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        text = self._delivery_text(task)
+        task.context["delivery_summary"] = text
+        if self.tool_executor.settings.demo_safe_mode or not task.chat_id:
+            artifact = self.tool_executor.local.save_markdown("Delivery preview", text, "message_preview")
+            artifact.source_task_id = task.task_id
+            return ToolResult(ok=True, output=text, artifact=artifact, url=artifact.url, raw={"demo_safe_mode": True})
+        result = self.tool_executor.im.send_text(task.chat_id, text)
+        return ToolResult(ok=bool(result.get("ok")), output=text, error=result.get("fallback_message"), raw=result)
+
+    async def _scene_clarify_requirement(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
+        question = str(task.context.get("clarification_question") or "请补充你希望生成的成果类型，例如文档、PPT、白板流程图或发送摘要。")
+        task.context["clarification_question"] = question
+        await task_service.log(task, f"[clarify] {question}")
+        return ToolResult(ok=True, output=question, raw={"pause": True})
+
+    def _delivery_text(self, task: TaskState) -> str:
+        artifacts = [artifact for artifact in task.artifacts if artifact.url and artifact.artifact_type in {"doc", "slides", "whiteboard", "speaker_notes"}]
+        labels = {"doc": "文档", "slides": "PPT", "whiteboard": "白板", "speaker_notes": "讲稿"}
+        parts = [f"{labels.get(item.artifact_type, item.artifact_type)} v{item.version}: {item.url}" for item in artifacts]
+        if parts:
+            return f"AgentPilot 已完成：{task.title}。 " + " | ".join(parts)
+        return f"AgentPilot 已完成：{task.title}。请在 Dashboard 查看任务详情。"
 
     async def _apply_result(self, task: TaskState, step: SkillPlanStep, result: ToolResult) -> None:
         if result.artifact:

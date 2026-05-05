@@ -106,6 +106,76 @@ def is_followup_text(text: str) -> bool:
     return any(keyword in lowered for keyword in keywords)
 
 
+def is_new_task_text(text: str) -> bool:
+    lowered = text.lower()
+    create_verbs = (
+        "\u751f\u6210",
+        "\u5236\u4f5c",
+        "\u521b\u5efa",
+        "\u65b0\u5efa",
+        "\u8bf7\u6839\u636e",
+        "\u5e2e\u6211\u751f\u6210",
+        "\u5e2e\u6211\u505a",
+        "create",
+        "generate",
+        "make",
+    )
+    output_words = (
+        "\u6587\u6863",
+        "\u603b\u7ed3",
+        "\u62a5\u544a",
+        "ppt",
+        "slide",
+        "\u5e7b\u706f\u7247",
+        "\u767d\u677f",
+        "\u6d41\u7a0b\u56fe",
+    )
+    followup_refs = (
+        "\u521a\u624d",
+        "\u4e0a\u4e00\u4e2a",
+        "\u5df2\u6709",
+        "\u73b0\u6709",
+        "\u8fd9\u4e2a",
+        "\u5b83",
+        "\u7ee7\u7eed",
+        "\u518d",
+    )
+    if any(ref in lowered for ref in followup_refs) and not any(verb in lowered for verb in create_verbs):
+        return False
+    return any(verb in lowered for verb in create_verbs) and any(word in lowered for word in output_words)
+
+
+def should_create_task(text: str) -> bool:
+    if CREATE_ALL_MESSAGES:
+        return True
+    return is_new_task_text(text) or any(word in text for word in TRIGGER_WORDS) or bool(TRIGGER_PATTERN.search(text))
+
+
+def is_followup_text(text: str) -> bool:
+    lowered = text.lower()
+    if is_new_task_text(text):
+        return False
+    keywords = (
+        "\u8fdb\u5ea6",
+        "\u600e\u4e48\u6837",
+        "\u5230\u54ea",
+        "\u6539",
+        "\u4fee\u6539",
+        "\u6b63\u5f0f",
+        "\u6da6\u8272",
+        "\u8865\u4e00\u9875",
+        "\u52a0\u4e00\u9875",
+        "\u8865\u5145",
+        "\u53d1\u5230\u7fa4",
+        "\u53d1\u7fa4",
+        "\u53d1\u9001",
+        "\u4ea4\u4ed8",
+        "\u7ee7\u7eed",
+        "deliver",
+    )
+    return any(keyword in lowered for keyword in keywords)
+
+
 def get_active_task(chat_id: str) -> dict | None:
     try:
         response = httpx.get(f"{BACKEND_BASE_URL}/api/tasks/active", params={"chat_id": chat_id}, timeout=8)
