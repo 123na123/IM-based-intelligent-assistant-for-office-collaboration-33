@@ -23,9 +23,13 @@ Available intents: summarize_chat, generate_doc, generate_slides, generate_doc_a
 
 Rules:
 - If the user only asks about progress, use intent=query_progress.
+- Decide followup_mode carefully: use "followup" only when the user is clearly editing, continuing, sending, or asking about an existing artifact/task.
+- Use followup_mode="new_task" when the user provides a new set of requirements, a new topic, or asks to generate a new document/PPT, even if the wording contains "this requirement", "the requirement", or "this document".
+- Examples of new_task: "这是文档需求，请根据该需求生成总结文档", "根据下面需求生成PRD", "整理一版小程序需求文档".
+- Examples of followup: "删除这个文档中的非功能性需求", "给刚才的文档添加未来规划", "把上一版PPT改成5页".
 - If the user says "based on the previous discussion" or similar, include im.read_recent_messages in required_capabilities.
 - If the user wants to send a message to the chat, include im.send_message and set risk_level to at least medium.
-- Required fields: intent, confidence, goal, required_capabilities, risk_level, need_clarification, clarification_question, raw_command.
+- Required fields: intent, confidence, goal, followup_mode, requested_outputs, required_capabilities, risk_level, need_clarification, clarification_question, raw_command.
 
 User command:
 {command}

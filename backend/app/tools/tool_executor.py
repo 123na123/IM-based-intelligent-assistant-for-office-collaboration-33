@@ -4,6 +4,7 @@ from pydantic import BaseModel
 
 from app.config import get_settings
 from app.models.schemas import Artifact
+from app.services.message_context_service import build_llm_context, merge_messages
 from app.services.llm_service import LLMService
 from app.tools.doc_tool import LarkDocTool
 from app.tools.im_tool import LarkIMTool
@@ -45,15 +46,23 @@ class ToolExecutor:
     ) -> ToolResult:
         try:
             if skill_name == "im.read_recent_messages":
-                messages = []
                 event_messages = task_context.get("event_recent_messages", [])
-                if event_messages:
-                    messages.extend(event_messages)
-                messages.extend(self.im.read_recent_messages(chat_id, limit=int(args.get("limit", 30)), use_mock=use_mock_messages))
-                messages.append({"sender": "current_user_command", "text": command})
-                messages = self._dedupe_messages(messages)
-                task_context["messages"] = messages
-                return ToolResult(ok=True, output=messages, raw={"count": len(messages)})
+                lark_messages = self.im.read_recent_messages(chat_id, limit=min(int(args.get("limit", 20)), 20), use_mock=use_mock_messages)
+                messages = merge_messages(event_messages, lark_messages, max_items=24)
+                task_context["messages"] = [message.model_dump(mode="json") for message in messages]
+                candidate_context = build_llm_context(messages, command, max_items=18)
+                task_context["llm_context_candidates"] = candidate_context
+                task_context["llm_context"] = await self.llm.synthesize_message_context(candidate_context, command)
+                return ToolResult(
+                    ok=True,
+                    output=task_context["messages"],
+                    raw={
+                        "count": len(messages),
+                        "candidate_context_chars": len(candidate_context),
+                        "llm_context_chars": len(task_context["llm_context"]),
+                        "context_provider": self.llm.last_provider,
+                    },
+                )
 
             if tool == "llm":
                 return await self._execute_llm(args, task_context, command)
@@ -65,10 +74,11 @@ class ToolExecutor:
                 return ToolResult(ok=True, output=artifact.content, artifact=artifact, url=artifact.url, raw=artifact.metadata)
 
             if skill_name == "slides.create":
-                slides = args.get("slides") or task_context.get("slides")
+                slides = args.get("slides") or task_context.get("slide_deck") or task_context.get("slides")
                 if not slides:
-                    slides = await self.llm.generate_slides(str(task_context.get("doc_markdown") or task_context.get("summary") or ""))
+                    slides = await self.llm.generate_slides(str(task_context.get("doc_markdown") or task_context.get("summary") or task_context.get("llm_context") or ""))
                     task_context["slides"] = slides
+                    task_context["slide_deck"] = slides
                 title = str(args.get("title") or slides.get("title") or "汇报 PPT")
                 artifact = self.slides.create_slides(title, slides)
                 return ToolResult(ok=True, output=slides, artifact=artifact, url=artifact.url, raw=artifact.metadata)
@@ -103,20 +113,20 @@ class ToolExecutor:
         instruction = str(args.get("instruction") or args.get("operation") or "根据上下文生成内容")
         messages = task_context.get("messages", [])
         if any(word in operation + instruction.lower() for word in ["slides", "ppt", "幻灯片", "演示"]):
-            slides = await self.llm.generate_slides(str(args.get("source") or task_context.get("doc_markdown") or task_context.get("summary") or ""))
+            slides = await self.llm.generate_slides(str(args.get("source") or task_context.get("doc_markdown") or task_context.get("summary") or task_context.get("llm_context") or ""))
             task_context["slides"] = slides
             return ToolResult(ok=True, output=slides, raw=self._llm_raw())
         if any(word in operation + instruction.lower() for word in ["doc", "document", "文档", "方案"]):
-            markdown = await self.llm.generate_doc(str(args.get("source") or task_context.get("summary") or ""))
+            markdown = await self.llm.generate_doc(str(args.get("source") or task_context.get("summary") or task_context.get("llm_context") or ""))
             task_context["doc_markdown"] = markdown
             return ToolResult(ok=True, output=markdown, raw=self._llm_raw())
         if any(word in operation + instruction.lower() for word in ["summary", "summarize", "总结", "纪要"]):
             if "完整" in instruction or "文档" in instruction or "文件" in command:
-                markdown = await self.llm.generate_summary_doc(messages if isinstance(messages, list) else [], command)
+                markdown = await self.llm.generate_summary_doc(messages if isinstance(messages, list) else [], command, task_context.get("llm_context"))
                 task_context["doc_markdown"] = markdown
                 task_context["summary"] = markdown[:1200]
                 return ToolResult(ok=True, output=markdown, raw=self._llm_raw())
-            summary = await self.llm.summarize_chat(messages if isinstance(messages, list) else [])
+            summary = await self.llm.summarize_chat(messages if isinstance(messages, list) else [], task_context.get("llm_context"))
             task_context["summary"] = summary
             return ToolResult(ok=True, output=summary, raw=self._llm_raw())
         content = await self.llm.generate_structured_content(str(task_context.get("goal") or command), instruction, task_context)

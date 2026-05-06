@@ -4,7 +4,7 @@ import { connectTaskSocket } from "./ws/socket";
 import Dashboard from "./pages/Dashboard";
 import MobileDashboard from "./pages/MobileDashboard";
 
-const defaultCommand = "根据刚才讨论，生成一份项目方案文档，并制作 6 页汇报 PPT，适合明天给老师展示。";
+const defaultCommand = "请根据最近群聊内容，生成一份面向同学的 Billie Eilish 正式介绍总结文档，并在完成后把成果发送到飞书群。";
 
 function timeValue(value?: string) {
   return value ? new Date(value).getTime() : 0;

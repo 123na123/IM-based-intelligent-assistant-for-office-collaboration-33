@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+from app.models.schemas import SlideDeck, SlidePage
 
 
 class MockLLM:
@@ -219,11 +220,11 @@ class LLMService:
             return json.dumps(self.mock.generate_slides(str(context)), ensure_ascii=False)
         return self.mock.generate_doc(self.mock.summarize_chat(messages if isinstance(messages, list) else []))
 
-    async def summarize_chat(self, messages: list[dict[str, Any]]) -> str:
+    async def summarize_chat(self, messages: list[dict[str, Any]], llm_context: str | None = None) -> str:
         try:
             text = await self._chat_text(
                 "你是办公协同 Agent。请根据 IM 上下文生成中文摘要，必须忠实围绕用户实际输入，不要编造固定场景。",
-                json.dumps(messages, ensure_ascii=False),
+                llm_context or json.dumps(messages, ensure_ascii=False),
             )
             if text:
                 return text
@@ -231,7 +232,7 @@ class LLMService:
             self._fallback(exc)
         return self.mock.summarize_chat(messages)
 
-    async def generate_summary_doc(self, messages: list[dict[str, Any]], command: str) -> str:
+    async def generate_summary_doc(self, messages: list[dict[str, Any]], command: str, llm_context: str | None = None) -> str:
         try:
             text = await self._chat_text(
                 (
@@ -240,7 +241,7 @@ class LLMService:
                     "不要输出前言解释，不要说“以下是”，不要使用固定模板外壳。"
                     "文档必须包含清晰标题，并围绕真实讨论内容展开。"
                 ),
-                json.dumps({"command": command, "messages": messages}, ensure_ascii=False),
+                json.dumps({"command": command, "llm_context": llm_context, "messages": [] if llm_context else messages}, ensure_ascii=False),
             )
             if text:
                 return text
@@ -309,3 +310,177 @@ class LLMService:
         except Exception as exc:
             self._fallback(exc)
         return self.mock.modify_slides(slides, instruction)
+
+    async def synthesize_message_context(self, llm_context: str, trigger_command: str, max_chars: int = 7000) -> str:
+        """Ask the model to keep only context relevant to the current project/instruction."""
+
+        if not llm_context.strip():
+            return llm_context
+        try:
+            text = await self._chat_text(
+                (
+                    "You are preparing context for an office automation agent. "
+                    "Select only information relevant to the current user instruction. "
+                    "Remove previous AgentPilot delivery/status chatter, unrelated topics, duplicate messages, and stale requirements. "
+                    "Return a concise Chinese context block with sections: 相关事实, 用户要求, 约束与素材, 可忽略信息. "
+                    "Do not invent facts."
+                ),
+                json.dumps({"current_instruction": trigger_command, "candidate_context": llm_context[:max_chars]}, ensure_ascii=False),
+            )
+            if text and len(text.strip()) >= 40:
+                return text.strip()
+        except Exception as exc:
+            self._fallback(exc)
+        return llm_context
+
+    async def generate_slides(
+        self,
+        doc: str,
+        audience: str | None = None,
+        desired_pages: int | None = None,
+        tone: str | None = None,
+        scenario: str | None = None,
+    ) -> dict[str, Any]:
+        desired_pages = desired_pages or self._infer_desired_pages(doc) or 6
+        try:
+            text = await self._chat_text(
+                (
+                    "You are a senior presentation designer. Return strict JSON matching this schema: "
+                    "{\"title\": string, \"audience\": string|null, \"duration_minutes\": number|null, "
+                    "\"theme\": string, \"pages\": [{\"page\": number, \"title\": string, "
+                    "\"slide_type\": \"cover|agenda|problem|solution|architecture|timeline|comparison|summary|qa\", "
+                    "\"bullets\": string[], \"speaker_notes\": string|null, \"visual_hint\": string|null, "
+                    "\"diagram_code\": string|null}], \"metadata\": object}. "
+                    "Do not use markdown fences. Do not output the legacy key 'slides'."
+                ),
+                json.dumps(
+                    {
+                        "source": doc,
+                        "audience": audience,
+                        "desired_pages": desired_pages,
+                        "tone": tone or "professional",
+                        "scenario": scenario or "presentation",
+                    },
+                    ensure_ascii=False,
+                ),
+                json_mode=True,
+            )
+            if text:
+                return self.normalize_slide_deck(self._parse_json_object(text), desired_pages=desired_pages).model_dump(mode="json")
+        except Exception as exc:
+            self._fallback(exc)
+        return self.normalize_slide_deck(self.mock.generate_slides(doc), desired_pages=desired_pages).model_dump(mode="json")
+
+    async def generate_speaker_notes(self, slides: dict[str, Any]) -> str:
+        deck = self.normalize_slide_deck(slides)
+        try:
+            text = await self._chat_text(
+                "Generate concise Chinese speaker notes for this SlideDeck. Keep the notes practical and page-by-page.",
+                json.dumps(deck.model_dump(mode="json"), ensure_ascii=False),
+            )
+            if text:
+                return text
+        except Exception as exc:
+            self._fallback(exc)
+        return self.mock.generate_speaker_notes({"slides": [page.model_dump(mode="json") for page in deck.pages]})
+
+    async def modify_slides(self, slides: dict[str, Any], instruction: str) -> dict[str, Any]:
+        deck = self.normalize_slide_deck(slides)
+        try:
+            text = await self._chat_text(
+                (
+                    "Revise this SlideDeck according to the user instruction. Return the full revised SlideDeck JSON "
+                    "with the same schema. Preserve existing pages unless the instruction asks for changes."
+                ),
+                json.dumps({"instruction": instruction, "deck": deck.model_dump(mode="json")}, ensure_ascii=False),
+                json_mode=True,
+            )
+            if text:
+                return self.normalize_slide_deck(self._parse_json_object(text)).model_dump(mode="json")
+        except Exception as exc:
+            self._fallback(exc)
+        legacy = self.mock.modify_slides({"slides": [page.model_dump(mode="json") for page in deck.pages]}, instruction)
+        return self.normalize_slide_deck(legacy).model_dump(mode="json")
+
+    def normalize_slide_deck(self, value: dict[str, Any] | SlideDeck, desired_pages: int | None = None) -> SlideDeck:
+        if isinstance(value, SlideDeck):
+            return value
+        raw_pages = value.get("pages") or value.get("slides") or []
+        page_count = len(raw_pages) if isinstance(raw_pages, list) else 0
+        pages: list[SlidePage] = []
+        allowed = {"cover", "agenda", "problem", "solution", "architecture", "timeline", "comparison", "summary", "qa"}
+        for index, item in enumerate(raw_pages if isinstance(raw_pages, list) else [], start=1):
+            if not isinstance(item, dict):
+                continue
+            slide_type = str(item.get("slide_type") or self._default_slide_type(index, page_count)).lower()
+            if slide_type not in allowed:
+                slide_type = self._default_slide_type(index, page_count)
+            bullets = item.get("bullets") or item.get("points") or item.get("items") or []
+            if isinstance(bullets, str):
+                bullets = [line.strip("- ").strip() for line in bullets.splitlines() if line.strip()]
+            if not isinstance(bullets, list):
+                bullets = [str(bullets)]
+            pages.append(
+                SlidePage(
+                    page=int(item.get("page") or index),
+                    title=str(item.get("title") or f"Slide {index}"),
+                    slide_type=slide_type,
+                    bullets=[str(bullet) for bullet in bullets[:8]],
+                    speaker_notes=item.get("speaker_notes") or item.get("notes"),
+                    visual_hint=item.get("visual_hint"),
+                    diagram_code=item.get("diagram_code"),
+                )
+            )
+        if not pages:
+            pages = self._fallback_pages(str(value), desired_pages or 6)
+        if desired_pages and desired_pages > len(pages):
+            for index in range(len(pages) + 1, desired_pages + 1):
+                pages.append(SlidePage(page=index, title=f"补充页 {index}", slide_type="solution", bullets=["补充关键内容", "承接前文结构"]))
+        for index, page in enumerate(pages, start=1):
+            page.page = index
+        return SlideDeck(
+            title=str(value.get("title") or "AgentPilot Slides"),
+            audience=value.get("audience"),
+            duration_minutes=value.get("duration_minutes"),
+            theme=str(value.get("theme") or "clean"),
+            pages=pages,
+            metadata=value.get("metadata") if isinstance(value.get("metadata"), dict) else {},
+        )
+
+    def generate_marp_markdown(self, deck: dict[str, Any] | SlideDeck) -> str:
+        normalized = self.normalize_slide_deck(deck)
+        lines = ["---", "marp: true", f"title: {normalized.title}", "theme: default", "paginate: true", "---", ""]
+        for page in normalized.pages:
+            lines.extend([f"# {page.title}", ""])
+            lines.extend(f"- {item}" for item in page.bullets)
+            if page.diagram_code:
+                lines.extend(["", "```mermaid", page.diagram_code, "```"])
+            if page.speaker_notes:
+                lines.extend(["", "<!--", page.speaker_notes, "-->"])
+            lines.extend(["", "---", ""])
+        return "\n".join(lines)
+
+    def generate_reveal_html(self, deck: dict[str, Any] | SlideDeck) -> str:
+        from app.tools.local_artifact_tool import LocalArtifactTool
+
+        return LocalArtifactTool().render_reveal_deck(self.normalize_slide_deck(deck))
+
+    def _infer_desired_pages(self, text: str) -> int | None:
+        match = re.search(r"(\d+)\s*(?:页|p|P|slides?|张)", text)
+        return int(match.group(1)) if match else None
+
+    def _default_slide_type(self, index: int, total: int) -> str:
+        if index == 1:
+            return "cover"
+        if index == 2:
+            return "agenda"
+        if total and index == total:
+            return "summary"
+        return "solution"
+
+    def _fallback_pages(self, text: str, count: int) -> list[SlidePage]:
+        topic = self.mock._topic(text)
+        pages = [SlidePage(page=1, title=topic, slide_type="cover", bullets=["主题概览", "核心信息", "交付目标"])]
+        for index in range(2, count + 1):
+            pages.append(SlidePage(page=index, title=f"要点 {index - 1}", slide_type="solution" if index < count else "summary", bullets=[text[:80] or "关键内容", "结构化表达", "后续行动"]))
+        return pages

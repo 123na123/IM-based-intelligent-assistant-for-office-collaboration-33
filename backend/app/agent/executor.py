@@ -4,9 +4,12 @@ from copy import deepcopy
 from typing import Any
 
 from app.agent.tool_router import ToolRouter
+from app.config import get_settings
 from app.models.schemas import Artifact, TaskState
+from app.services.message_context_service import build_llm_context
 from app.services.task_service import task_service
 from app.skills.schemas import AgentPlan, SkillPlanStep
+from app.tools.whiteboard_tool import WhiteboardTool
 from app.tools.tool_executor import ToolExecutor, ToolResult
 
 
@@ -14,8 +17,10 @@ class Executor:
     """Execute dynamic AgentPlan steps and keep legacy execution as fallback."""
 
     def __init__(self) -> None:
+        self.settings = get_settings()
         self.tools = ToolRouter()
         self.tool_executor = ToolExecutor()
+        self.whiteboard_tool = WhiteboardTool()
 
     async def execute(self, task: TaskState, use_mock_messages: bool = True) -> None:
         task.status = "running"
@@ -34,9 +39,13 @@ class Executor:
             for index, plan_step in enumerate(agent_plan.steps, start=1):
                 task_step = self._task_step_for(task, plan_step.step_id)
                 task_step.status = "running"
-                task.current_step = plan_step.name
+                stage = self._stage_name(plan_step)
+                task.current_step = stage
+                task.current_stage = stage
                 task.progress = max(task.progress, int((index - 1) / total * 100))
                 await task_service.log(task, f"[executor] running {plan_step.step_id} with skill {plan_step.skill_name}")
+                if self._is_major_stage(plan_step):
+                    self._maybe_push_progress(task)
                 resolved = self._resolve_args(deepcopy(plan_step.args), task, task.context["observations"])
                 if plan_step.tool == "scene" or plan_step.metadata.get("runtime") == "scene":
                     result = await self._execute_scene_step(task, plan_step, resolved, use_mock_messages)
@@ -55,6 +64,7 @@ class Executor:
                 if not result.ok:
                     task_step.status = "failed"
                     task_step.detail = result.error or "tool failed"
+                    task.error_message = result.error or "tool failed"
                     await task_service.log(task, f"[executor] step failed: {result.error}")
                     if not await self._fallback_after_failure(task, plan_step, result):
                         raise RuntimeError(result.error or f"step {plan_step.step_id} failed")
@@ -64,22 +74,28 @@ class Executor:
                     task_service.save_checkpoint(task, plan_step.step_id)
                     if isinstance(result.raw, dict) and result.raw.get("pause"):
                         task.status = "waiting_for_user"
-                        task.current_step = plan_step.name
+                        task.current_step = stage
+                        task.current_stage = stage
                         await task_service.persist_and_publish(task)
                         return
                     await task_service.log(task, f"完成：{plan_step.name}")
                 await task_service.persist_and_publish(task)
                 await asyncio.sleep(0.25)
             task.status = "completed"
-            task.current_step = "任务完成"
+            task.current_step = "成果已生成"
+            task.current_stage = "成果已生成"
             task.progress = 100
             task_service.save_checkpoint(task, "task_completed")
             await task_service.persist_and_publish(task)
+            self._maybe_push_progress(task, force=True)
         except Exception as exc:
             task.status = "failed"
             task.current_step = "任务失败"
+            task.current_stage = "任务失败"
+            task.error_message = str(exc)
             await task_service.log(task, f"任务失败：{exc}")
             await task_service.persist_and_publish(task)
+            self._maybe_push_progress(task, force=True)
 
     async def _execute_scene_step(
         self,
@@ -111,7 +127,7 @@ class Executor:
         return await self.tool_executor.execute(
             "im.read_recent_messages",
             "im",
-            {"limit": 30},
+            {"limit": 20},
             task.context,
             task.command,
             task.chat_id,
@@ -120,13 +136,15 @@ class Executor:
 
     async def _scene_understand_and_plan(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
         messages = task.context.get("messages", [])
-        summary = await self.tool_executor.llm.summarize_chat(messages if isinstance(messages, list) else [])
+        task.context["llm_context"] = task.context.get("llm_context") or build_llm_context(messages if isinstance(messages, list) else [], task.command)
+        summary = await self.tool_executor.llm.summarize_chat(messages if isinstance(messages, list) else [], task.context.get("llm_context"))
         task.context["summary"] = summary
         task.context["planning_notes"] = {"requested_outputs": args.get("requested_outputs") or [], "source": "scene_runtime"}
         return ToolResult(ok=True, output=task.context["planning_notes"], raw=self.tool_executor._llm_raw())
 
     async def _scene_generate_doc(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
-        markdown = await self.tool_executor.llm.generate_summary_doc(task.context.get("messages", []), task.command)
+        task.context["llm_context"] = task.context.get("llm_context") or build_llm_context(task.context.get("messages", []), task.command)
+        markdown = await self.tool_executor.llm.generate_summary_doc(task.context.get("messages", []), task.command, task.context.get("llm_context"))
         if not markdown:
             markdown = await self.tool_executor.llm.generate_doc(str(task.context.get("summary") or task.command))
         task.context["doc_markdown"] = markdown
@@ -146,7 +164,7 @@ class Executor:
         return ToolResult(ok=True, output=spec, artifact=artifact, url=artifact.url, raw={"provider": self.tool_executor.llm.last_provider})
 
     async def _scene_generate_slides(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
-        source = str(task.context.get("doc_markdown") or task.context.get("summary") or task.command)
+        source = str(task.context.get("doc_markdown") or task.context.get("summary") or task.context.get("llm_context") or task.command)
         slides = await self.tool_executor.llm.generate_slides(source)
         task.context["slides"] = slides
         task.context["slide_deck"] = slides
@@ -154,7 +172,13 @@ class Executor:
         artifact = self.tool_executor.slides.create_slides(title, slides)
         artifact.source_task_id = task.task_id
         artifact.metadata["slides"] = slides
+        artifact.metadata["slide_deck"] = slides
         task.context["current_slide_artifact_id"] = artifact.artifact_id
+        whiteboard = self.whiteboard_tool.create_from_slide_deck(slides)
+        if whiteboard:
+            whiteboard.source_task_id = task.task_id
+            await task_service.add_artifact(task, whiteboard)
+            task.context["current_whiteboard_artifact_id"] = whiteboard.artifact_id
         return ToolResult(ok=True, output=slides, artifact=artifact, url=artifact.url, raw=artifact.metadata)
 
     async def _scene_rehearse_slides(self, task: TaskState, step: SkillPlanStep, args: dict[str, Any], use_mock_messages: bool) -> ToolResult:
@@ -193,6 +217,46 @@ class Executor:
         if parts:
             return f"AgentPilot 已完成：{task.title}。 " + " | ".join(parts)
         return f"AgentPilot 已完成：{task.title}。请在 Dashboard 查看任务详情。"
+
+    def _stage_name(self, step: SkillPlanStep) -> str:
+        scene_id = step.scene_id or step.metadata.get("scene_id")
+        skill_name = step.skill_name
+        if scene_id == "understand_and_plan":
+            return "正在理解需求 / 生成任务计划"
+        if scene_id in {"generate_doc", "edit_doc"} or skill_name in {"docs.create", "llm.generate_doc", "llm.generate_summary_doc"}:
+            return "正在生成飞书文档"
+        if scene_id == "generate_slides" or skill_name == "slides.create":
+            return "正在生成 PPT"
+        if scene_id == "generate_whiteboard":
+            return "正在生成白板"
+        if scene_id == "rehearse_slides":
+            return "正在生成讲稿"
+        if scene_id in {"sync_multi_device", "deliver_summary"} or skill_name == "im.send_message":
+            return "正在上传或发送成果"
+        return step.scene_name or step.name
+
+    def _is_major_stage(self, step: SkillPlanStep) -> bool:
+        scene_id = step.scene_id or step.metadata.get("scene_id")
+        return scene_id in {
+            "understand_and_plan",
+            "generate_doc",
+            "edit_doc",
+            "generate_slides",
+            "generate_whiteboard",
+            "rehearse_slides",
+            "sync_multi_device",
+            "deliver_summary",
+        } or step.skill_name in {"docs.create", "slides.create", "im.send_message"}
+
+    def _maybe_push_progress(self, task: TaskState, force: bool = False) -> None:
+        if not (self.settings.agentpilot_feishu_progress_push and task.chat_id and task.trigger_source == "im"):
+            return
+        sent = task.context.setdefault("progress_push_sent", [])
+        key = f"{task.status}:{task.current_stage}:{task.progress}"
+        if not force and (key in sent or len(sent) >= 6):
+            return
+        sent.append(key)
+        task_service.push_progress_to_feishu(task)
 
     async def _apply_result(self, task: TaskState, step: SkillPlanStep, result: ToolResult) -> None:
         if result.artifact:

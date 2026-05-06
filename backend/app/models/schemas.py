@@ -7,6 +7,9 @@ from pydantic import BaseModel, Field
 TaskStatus = Literal["created", "running", "completed", "failed", "waiting_for_user"]
 StepStatus = Literal["pending", "running", "done", "failed"]
 TriggerSource = Literal["web", "im", "followup"]
+MessageRole = Literal["user", "bot", "system"]
+MessageSource = Literal["event_cache", "lark_cli", "synthetic"]
+SlideType = Literal["cover", "agenda", "problem", "solution", "architecture", "timeline", "comparison", "summary", "qa"]
 
 
 class Artifact(BaseModel):
@@ -22,6 +25,39 @@ class Artifact(BaseModel):
     source_task_id: str | None = None
     source_step_id: str | None = None
     editable_state: dict[str, Any] = Field(default_factory=dict)
+
+
+class NormalizedMessage(BaseModel):
+    message_id: str
+    chat_id: str
+    sender_id: str | None = None
+    sender_name: str | None = None
+    role: MessageRole = "user"
+    text: str
+    created_at: datetime | None = None
+    mentions: list[str] = Field(default_factory=list)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
+    message_type: str = "text"
+    source: MessageSource = "synthetic"
+
+
+class SlidePage(BaseModel):
+    page: int
+    title: str
+    slide_type: SlideType = "solution"
+    bullets: list[str] = Field(default_factory=list)
+    speaker_notes: str | None = None
+    visual_hint: str | None = None
+    diagram_code: str | None = None
+
+
+class SlideDeck(BaseModel):
+    title: str
+    audience: str | None = None
+    duration_minutes: int | None = None
+    theme: str = "clean"
+    pages: list[SlidePage] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class TaskStep(BaseModel):
@@ -55,6 +91,7 @@ class TaskState(BaseModel):
     title: str
     command: str
     chat_id: str | None = None
+    user_id: str | None = None
     workspace_id: str | None = None
     parent_task_id: str | None = None
     trigger_source: TriggerSource = "web"
@@ -62,6 +99,9 @@ class TaskState(BaseModel):
     status: TaskStatus = "created"
     progress: int = 0
     current_step: str = ""
+    current_stage: str = ""
+    artifact_url: str | None = None
+    error_message: str | None = None
     intent: str = ""
     steps: list[TaskStep] = Field(default_factory=list)
     artifacts: list[Artifact] = Field(default_factory=list)
@@ -74,6 +114,7 @@ class TaskState(BaseModel):
 class CreateDemoTaskRequest(BaseModel):
     command: str
     chat_id: str | None = None
+    user_id: str | None = None
     use_mock_messages: bool = True
     recent_messages: list[dict[str, Any]] = Field(default_factory=list)
 

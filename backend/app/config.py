@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 180
     llm_max_retries: int = 1
     demo_safe_mode: bool = True
+    agentpilot_feishu_progress_push: bool = True
     agent_use_llm_router: bool = True
     agent_use_llm_planner: bool = True
     agent_max_skills: int = 6

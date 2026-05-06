@@ -10,14 +10,23 @@ from app.models.schemas import (
     FollowupCommandRequest,
     TaskState,
 )
-from app.services.task_service import task_service
+from app.services.task_service import format_task_progress_message, task_progress_payload, task_service
 
 router = APIRouter(prefix="/api/tasks", tags=["tasks"])
 
 
+async def _run_followup(task_id: str, command: str) -> None:
+    try:
+        await orchestrator.handle_followup_command(task_id, command)
+    except Exception as exc:
+        task = task_service.get(task_id)
+        if task:
+            await task_service.log(task, f"[followup] failed: {exc}")
+
+
 @router.post("/demo", response_model=CreateDemoTaskResponse)
 async def create_demo_task(payload: CreateDemoTaskRequest) -> CreateDemoTaskResponse:
-    task = await orchestrator.start_task(payload.command, payload.chat_id, payload.use_mock_messages, payload.recent_messages)
+    task = await orchestrator.start_task(payload.command, payload.chat_id, payload.use_mock_messages, payload.recent_messages, user_id=payload.user_id)
     return CreateDemoTaskResponse(task_id=task.task_id, status=task.status)
 
 
@@ -50,6 +59,14 @@ async def get_active_waiting_task(chat_id: str = Query(...)) -> TaskState:
     return task
 
 
+@router.get("/latest-progress")
+async def get_latest_progress(chat_id: str | None = Query(None), user_id: str | None = Query(None)) -> dict:
+    task = task_service.get_latest_progress(chat_id=chat_id, user_id=user_id)
+    if not task:
+        return {"ok": True, "task": None, "message": "当前没有可查询的任务记录。"}
+    return {"ok": True, "task": task_progress_payload(task), "message": format_task_progress_message(task)}
+
+
 @router.get("/{task_id}", response_model=TaskState)
 async def get_task(task_id: str) -> TaskState:
     task = task_service.get(task_id)
@@ -70,7 +87,8 @@ async def followup(task_id: str, payload: FollowupCommandRequest) -> TaskState:
     task = task_service.get(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="task not found")
-    asyncio.create_task(orchestrator.handle_followup_command(task_id, payload.command))
+    await task_service.log(task, f"[followup] queued command: {payload.command[:120]}")
+    asyncio.create_task(_run_followup(task_id, payload.command))
     return task
 
 

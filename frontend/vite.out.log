@@ -1,0 +1,16 @@
+
+> agent-pilot-feishu-frontend@0.1.0 dev
+> vite --host 0.0.0.0
+
+Port 5173 is in use, trying another one...
+
+  [32m[1mVITE[22m v5.4.21[39m  [2mready in [0m[1m437[22m[2m[0m ms[22m
+
+  [32m➜[39m  [1mLocal[22m:   [36mhttp://localhost:[1m5174[22m/[39m
+  [32m➜[39m  [1mNetwork[22m: [36mhttp://198.18.0.1:[1m5174[22m/[39m
+  [32m➜[39m  [1mNetwork[22m: [36mhttp://10.180.191.164:[1m5174[22m/[39m
+[2m19:32:59[22m [36m[1m[vite][22m[39m [32mhmr update [39m[2m/src/pages/Dashboard.tsx[22m
+[2m19:33:18[22m [36m[1m[vite][22m[39m [32mhmr update [39m[2m/src/pages/Dashboard.tsx[22m
+[2m19:33:21[22m [36m[1m[vite][22m[39m [32mhmr update [39m[2m/src/pages/MobileDashboard.tsx[22m
+[2m19:33:34[22m [36m[1m[vite][22m[39m [32mhmr update [39m[2m/src/pages/MobileDashboard.tsx[22m
+[2m19:33:44[22m [36m[1m[vite][22m[39m [32mhmr update [39m[2m/src/styles.css[22m

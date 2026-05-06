@@ -14,6 +14,19 @@ const sceneLetters: Record<string, string> = {
   clarify_requirement: "?"
 };
 
+const sceneLabels: Record<string, string> = {
+  intent_entry: "读取群聊",
+  understand_and_plan: "理解与规划",
+  generate_doc: "生成文档",
+  edit_doc: "编辑文档",
+  generate_whiteboard: "生成白板",
+  generate_slides: "生成 PPT",
+  rehearse_slides: "生成讲稿",
+  sync_multi_device: "同步状态",
+  deliver_summary: "发送成果",
+  clarify_requirement: "补充需求"
+};
+
 function icon(status: StepStatus) {
   if (status === "done") return <Check size={16} />;
   if (status === "running") return <Loader2 className="spin" size={16} />;
@@ -26,7 +39,8 @@ function sceneKey(step: TaskStep) {
 }
 
 function sceneName(step: TaskStep) {
-  return step.scene_name || (step.metadata?.scene_name ? String(step.metadata.scene_name) : "Legacy Steps");
+  if (step.scene_id && sceneLabels[step.scene_id]) return sceneLabels[step.scene_id];
+  return step.scene_name || (step.metadata?.scene_name ? String(step.metadata.scene_name) : "基础步骤");
 }
 
 function groupSteps(steps: TaskStep[]) {
@@ -53,22 +67,29 @@ function coverage(steps: TaskStep[]) {
 export default function TaskTimeline({ task }: { task: TaskState | null }) {
   const groups = groupSteps(task?.steps ?? []);
   const covered = coverage(task?.steps ?? []);
+  const currentStage = task?.current_step || "等待任务启动";
+
   return (
     <section className="panel timelinePanel">
       <div className="panelTitle">
-        <h2>Agent Timeline</h2>
-        <span>{task ? `${task.progress}%` : "Waiting"}</span>
+        <div>
+          <h2>执行时间线</h2>
+          <p>{currentStage}</p>
+        </div>
+        <span>{task ? `${task.progress}%` : "Ready"}</span>
       </div>
+
       <div className="sceneCoverage">
-        <span>本次编排覆盖</span>
-        <b>{covered.length ? covered.join(" -> ") : "Legacy"}</b>
+        <span>本次流程覆盖</span>
+        <b>{covered.length ? covered.join(" -> ") : "等待规划"}</b>
       </div>
       <div className="progress"><i style={{ width: `${task?.progress ?? 0}%` }} /></div>
+
       <div className="steps">
         {groups.map((group) => (
           <div className="sceneGroup" key={`${group.id}-${group.steps[0]?.step_id}`}>
             <div className="sceneHeader">
-              <span>{sceneLetters[group.id] || "Legacy"}</span>
+              <span>{sceneLetters[group.id] || "L"}</span>
               <b>{group.name}</b>
             </div>
             {group.steps.map((step) => (
@@ -76,13 +97,13 @@ export default function TaskTimeline({ task }: { task: TaskState | null }) {
                 <span className="stepIcon">{icon(step.status)}</span>
                 <div>
                   <b>{step.name}</b>
-                  <p>{step.scene_name ? `${step.scene_name} · ${step.tool}` : step.tool}</p>
+                  <p>{step.tool}</p>
                 </div>
               </div>
             ))}
           </div>
         ))}
-        {!task && <p className="empty">等待创建任务后展示 Agent 编排过程。</p>}
+        {!task && <p className="empty">创建任务后，这里会展示 Agent 的规划、执行和交付过程。</p>}
       </div>
     </section>
   );

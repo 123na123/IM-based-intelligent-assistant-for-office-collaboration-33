@@ -4,7 +4,7 @@ import re
 from typing import Any
 
 from app.config import get_settings
-from app.models.schemas import Artifact
+from app.models.schemas import Artifact, SlideDeck
 from app.tools.lark_cli import LarkCLI
 from app.tools.local_artifact_tool import LocalArtifactTool
 
@@ -15,12 +15,29 @@ class LarkSlideTool:
         self.cli = LarkCLI()
         self.local = LocalArtifactTool()
 
-    def create_slides(self, title: str, slides: dict[str, Any]) -> Artifact:
+    def create_slides(self, title: str, slides: dict[str, Any] | SlideDeck) -> Artifact:
+        deck = self.local._coerce_deck(title, slides)
         result: dict[str, Any] | None = None
         create_result: dict[str, Any] | None = None
         slide_results: list[dict[str, Any]] = []
         if self.settings.lark_cli_enabled:
-            slide_xml = self._slides_to_xml(slides)
+            one_step = self._try_create_full_deck(title, deck)
+            if one_step.get("ok") and one_step.get("url"):
+                return Artifact(
+                    artifact_id=one_step.get("artifact_id") or one_step.get("deck_id") or one_step["url"],
+                    artifact_type="slides",
+                    title=title,
+                    url=one_step["url"],
+                    preview=json.dumps(deck.model_dump(mode="json"), ensure_ascii=False)[:1200],
+                    content=json.dumps(deck.model_dump(mode="json"), ensure_ascii=False),
+                    metadata={
+                        "provider": "lark",
+                        "slide_deck": deck.model_dump(mode="json"),
+                        "page_count": len(deck.pages),
+                        "create_cli": one_step.get("cli"),
+                    },
+                )
+            slide_xml = self._slides_to_xml(deck)
             if slide_xml:
                 create_result = self.cli.run(["slides", "+create", "--as", "user", "--title", title], timeout=90)
                 result = create_result
@@ -58,17 +75,21 @@ class LarkSlideTool:
                             artifact_type="slides",
                             title=title,
                             url=url,
-                            preview=str(slides),
+                            preview=json.dumps(deck.model_dump(mode="json"), ensure_ascii=False)[:1200],
+                            content=json.dumps(deck.model_dump(mode="json"), ensure_ascii=False),
                             metadata={
                                 "create_cli": create_result,
                                 "slide_cli": slide_results,
-                                "slides": slides,
+                                "slides": deck.model_dump(mode="json"),
+                                "slide_deck": deck.model_dump(mode="json"),
                                 "slide_count": len(slide_xml),
+                                "page_count": len(deck.pages),
                                 "provider": "lark",
                             },
                         )
-        artifact = self.local.save_slides_html(title, slides)
+        artifact = self.local.save_reveal_deck(deck)
         artifact.metadata["fallback_reason"] = "lark-cli slides +create unavailable or failed"
+        artifact.metadata["page_count"] = len(deck.pages)
         if create_result is not None:
             artifact.metadata["create_cli"] = create_result
         if slide_results:
@@ -77,21 +98,28 @@ class LarkSlideTool:
             artifact.metadata["cli"] = result
         return artifact
 
-    def _slides_to_xml(self, slides: dict[str, Any]) -> list[str]:
-        deck = slides.get("slides", [])
-        if not isinstance(deck, list):
-            return []
-        return [self._slide_to_xml(index + 1, slide) for index, slide in enumerate(deck)]
+    def _try_create_full_deck(self, title: str, deck: SlideDeck) -> dict[str, Any]:
+        data = json.dumps({"title": title, "slides": deck.model_dump(mode="json")}, ensure_ascii=False)
+        result = self.cli.run_with_input(["slides", "+create", "--as", "user", "--title", title, "--slides", "-"], data, timeout=120)
+        if not result["ok"]:
+            return {"ok": False, "cli": result}
+        url = self._extract_url(result.get("stdout", ""))
+        deck_id = self._extract_presentation_id(result.get("stdout", ""))
+        return {"ok": bool(url or deck_id), "url": url or (f"https://www.feishu.cn/slides/{deck_id}" if deck_id else ""), "deck_id": deck_id, "artifact_id": deck_id, "cli": result}
 
-    def _slide_to_xml(self, page: int, slide: dict[str, Any]) -> str:
-        title = self._escape(str(slide.get("title") or f"Slide {page}"))
-        bullets = slide.get("bullets") or slide.get("points") or slide.get("items") or []
+    def _slides_to_xml(self, deck: SlideDeck) -> list[str]:
+        return [self._slide_to_xml(page) for page in deck.pages]
+
+    def _slide_to_xml(self, slide: Any) -> str:
+        page = int(getattr(slide, "page", 1))
+        title = self._escape(str(getattr(slide, "title", "") or f"Slide {page}"))
+        bullets = getattr(slide, "bullets", []) or []
         if isinstance(bullets, str):
             bullets = [line.strip("- ").strip() for line in bullets.splitlines() if line.strip()]
         if not isinstance(bullets, list):
             bullets = [str(bullets)]
         bullet_items = "".join(f"<li><p>{self._escape(self._trim(str(item), 120))}</p></li>" for item in bullets[:6])
-        notes = self._escape(self._trim(str(slide.get("speaker_notes") or slide.get("notes") or ""), 260))
+        notes = self._escape(self._trim(str(getattr(slide, "speaker_notes", "") or ""), 260))
         return f"""<slide xmlns="http://www.larkoffice.com/sml/2.0">
   <style>
     <fill><fillColor color="rgb(248,250,252)"/></fill>
@@ -174,9 +202,12 @@ class LarkSlideTool:
                     return found
         return None
 
-    def update_slide(self, deck_id_or_url: str, page: int, instruction: str, slides: dict[str, Any]) -> Artifact:
-        artifact = self.local.save_slides_html("Updated Slides Preview", slides)
-        artifact.metadata["fallback_reason"] = "slides update uses local HTML fallback for demo stability"
+    def update_slide(self, deck_id_or_url: str, page: int, instruction: str, slides: dict[str, Any] | SlideDeck) -> Artifact:
+        deck = self.local._coerce_deck("Updated Slides Preview", slides)
+        artifact = self.create_slides(deck.title or "Updated Slides Preview", deck)
+        artifact.parent_artifact_id = deck_id_or_url
+        artifact.metadata["fallback_reason"] = artifact.metadata.get("fallback_reason") or "slides update re-rendered the full deck"
         artifact.metadata["instruction"] = instruction
         artifact.metadata["page"] = page
+        artifact.metadata["page_count"] = len(deck.pages)
         return artifact

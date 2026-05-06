@@ -291,3 +291,21 @@ lark-cli docs +create --api-version v2 --as user --doc-format markdown --content
 3. 展示 Agent 自动规划、工具调用日志、文档/PPT/讲稿成果。
 4. 在飞书或 Dashboard 追加修改指令，展示自然语言迭代能力。
 5. 缩窄浏览器窗口，展示移动端响应式同步。
+
+## Feishu Progress Feedback
+
+在飞书群里发送 `查看进度`、`查询进度`、`任务进度`、`当前进展`、`现在做到哪了` 等消息时，监听脚本会调用：
+
+```text
+GET /api/tasks/latest-progress?chat_id=<chat_id>&user_id=<user_id>
+```
+
+该查询只返回最近任务状态，不会创建新任务。后端会优先返回当前群聊最近一个未完成任务；如果没有未完成任务，则返回最近一个已完成或失败任务。
+
+Agent 主动阶段性反馈由环境变量控制：
+
+```env
+AGENTPILOT_FEISHU_PROGRESS_PUSH=true
+```
+
+开启后，IM 触发的任务会在“已接收、理解需求、生成计划、生成文档/PPT/讲稿/白板、上传或发送成果、完成/失败”等关键阶段向群聊发送简短进度消息。发送失败只写日志，不会中断任务。

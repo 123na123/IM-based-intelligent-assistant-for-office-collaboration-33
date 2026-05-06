@@ -124,6 +124,18 @@ def list_tasks() -> list[TaskState]:
         return [TaskState.model_validate(json.loads(item.payload)) for item in records]
 
 
+def find_latest_task_progress(chat_id: str | None = None, user_id: str | None = None) -> TaskState | None:
+    tasks = list_tasks()
+    if chat_id:
+        tasks = [task for task in tasks if task.chat_id == chat_id]
+    if user_id:
+        user_matches = [task for task in tasks if task.user_id == user_id]
+        if user_matches:
+            tasks = user_matches
+    unfinished = [task for task in tasks if task.status not in {"completed", "failed"}]
+    return (unfinished or tasks or [None])[0]
+
+
 def get_or_create_session(chat_id: str) -> ConversationSession:
     now = datetime.utcnow()
     with Session(engine) as session:
